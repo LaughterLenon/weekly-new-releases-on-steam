@@ -1,0 +1,279 @@
+"""Zbiera gry wydane na Steam w ostatnich dniach i ocenia je wg biblioteki i listy zyczen.
+
+  py steam_nowosci.py [--days 7] [--keep 75]   -> kandydaci.json obok skryptu
+  py steam_nowosci.py --mark 123,456           -> zapamietaj polecone gry (nie wroca)
+
+Tylko biblioteka standardowa; bez klucza API i bez logowania.
+"""
+import argparse, html, json, math, re, sys, time, urllib.parse, urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = HERE / "config.json"  # opcjonalny, wzor: config.example.json
+STEAM_ID_BASE = 76561197960265728
+HISTORY = HERE / "polecone.json"
+OUT = HERE / "kandydaci.json"
+AI_CANARY = 1808500  # ARC Raiders: ma deklaracje AI, sluzy do testu wykrywania
+COOKIE = "birthtime=0; lastagecheckage=1-0-1990; wants_mature_content=1"
+warnings = []
+
+
+def find_steam():
+    """Folder Steam: rejestr na Windows, typowe sciezki na Linuksie i macOS."""
+    found = []
+    if sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+                found.append(Path(winreg.QueryValueEx(k, "SteamPath")[0]))
+        except OSError:
+            pass
+        found.append(Path(r"C:\Program Files (x86)\Steam"))
+    home = Path.home()
+    found += [home / ".steam/steam", home / ".local/share/Steam", home / "Library/Application Support/Steam"]
+    return next((p for p in found if (p / "userdata").is_dir()), None)
+
+
+def settings():
+    """Zwraca (folder Steam, id konta, kod kraju) z config.json albo wykryte automatycznie."""
+    cfg = json.loads(CONFIG.read_text("utf-8-sig")) if CONFIG.exists() else {}
+    steam = Path(cfg["steam_path"]) if cfg.get("steam_path") else find_steam()
+    if not steam or not (steam / "userdata").is_dir():
+        sys.exit("BLAD: nie znaleziono folderu Steam. Podaj steam_path w config.json.")
+    account = int(cfg.get("account_id") or 0)
+    if account > STEAM_ID_BASE:  # podano SteamID64
+        account -= STEAM_ID_BASE
+    if not account:
+        # konto uzywane ostatnio na tym komputerze
+        files = [f for f in steam.glob("userdata/*/config/localconfig.vdf") if f.parts[-3] not in ("0", "ac")]
+        if not files:
+            sys.exit("BLAD: brak konta Steam na tym komputerze. Zaloguj sie w aplikacji Steam.")
+        account = int(max(files, key=lambda f: f.stat().st_mtime).parts[-3])
+    return steam, account, cfg.get("country", "PL").upper()
+
+
+def fetch(url, tries=4):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Cookie": COOKIE})
+            with urllib.request.urlopen(req, timeout=40) as r:
+                return r.read().decode("utf-8", "replace")
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(5 * 3 ** i)
+
+
+def parse_vdf(text):
+    root, stack, key = {}, [], None
+    cur = root
+    for m in re.finditer(r'"((?:\\.|[^"\\])*)"|([{}])', text):
+        if m[2] == "{":
+            new = {}
+            cur[key.lower()] = new
+            stack.append(cur)
+            cur, key = new, None
+        elif m[2] == "}":
+            cur, key = stack.pop(), None
+        elif key is None:
+            key = m[1]
+        else:
+            cur[key.lower()] = m[1]
+            key = None
+    return root
+
+
+def library(steam, account):
+    """Zwraca ({appid: (minuty, ostatnio_grane)}, zbior posiadanych)."""
+    cfg = steam / "userdata" / str(account) / "config"
+    data = parse_vdf((cfg / "localconfig.vdf").read_text("utf-8", "replace"))
+    apps = data["userlocalconfigstore"]["software"]["valve"]["steam"]["apps"]
+    played = {int(a): (int(v.get("playtime", 0)), int(v.get("lastplayed", 0)))
+              for a, v in apps.items() if a.isdigit() and isinstance(v, dict) and int(v.get("playtime", 0))}
+    owned = set(played) | {int(p.stem) for p in (cfg / "librarycache").glob("*.json") if p.stem.isdigit()}
+    return played, owned
+
+
+def wishlist(account):
+    url = f"https://api.steampowered.com/IWishlistService/GetWishlist/v1/?steamid={account + STEAM_ID_BASE}"
+    items = json.loads(fetch(url)).get("response", {}).get("items", [])
+    if not items:
+        warnings.append("Lista zyczen jest pusta lub prywatna - profil oparty tylko na bibliotece.")
+    return {i["appid"] for i in items}
+
+
+def details(ids, country):
+    out, ids = {}, list(ids)
+    for i in range(0, len(ids), 50):
+        q = {"ids": [{"appid": a} for a in ids[i:i + 50]],
+             "context": {"language": "english", "country_code": country},
+             "data_request": {"include_release": True, "include_tag_count": 20,
+                              "include_reviews": True, "include_basic_info": True}}
+        url = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=" + \
+              urllib.parse.quote(json.dumps(q, separators=(",", ":")))
+        for it in json.loads(fetch(url))["response"].get("store_items", []):
+            if it.get("success") == 1 and it.get("appid"):
+                out[it["appid"]] = it
+    return out
+
+
+def released_since(cutoff, country):
+    """Id gier z wyszukiwarki (od najnowszych), az cala strona jest starsza niz cutoff."""
+    found = {}
+    for start in range(0, 5000, 100):
+        url = ("https://store.steampowered.com/search/results/?query&count=100&sort_by=Released_DESC"
+               f"&category1=998&infinite=1&l=english&cc={country}&ndl=1&start={start}")
+        ids = [int(x) for x in re.findall(r'data-ds-appid="(\d+)"', json.loads(fetch(url))["results_html"])]
+        if not ids:
+            break
+        page = details(ids, country)
+        fresh = {a: d for a, d in page.items()
+                 if cutoff <= d.get("release", {}).get("steam_release_date", 0) <= time.time()}
+        found.update(fresh)
+        if not fresh:
+            break
+        time.sleep(0.3)
+    else:
+        warnings.append("Osiagnieto limit stron wyszukiwarki - lista nowosci moze byc niepelna.")
+    return found
+
+
+def ai_status(appid):
+    """(status, tresc deklaracji); status: 'ai', 'czysta' albo 'nieznany'."""
+    try:
+        page = fetch(f"https://store.steampowered.com/app/{appid}/?l=english")
+    except OSError:
+        return "nieznany", ""
+    m = re.search(r"<h2>\s*AI Generated Content Disclosure\s*</h2>(.{0,3000})", page, re.I | re.S)
+    if m:
+        quote = re.search(r"<i>(.*?)</i>", m[1], re.S)
+        text = re.sub(r"<[^>]+>|\s+", " ", quote[1] if quote else "")
+        return "ai", html.unescape(text).strip()[:200]
+    # tylko pelna strona gry (nie bramka wieku ani strona glowna) dowodzi braku deklaracji
+    ok = 'id="game_area_description"' in page and f"/app/{appid}" in page
+    return ("czysta" if ok else "nieznany"), ""
+
+
+def tag_vector(item, idf):
+    tags = item.get("tags", [])
+    top = max((t["weight"] for t in tags), default=0) or 1
+    v = {t["tagid"]: math.sqrt(t["weight"] / top) * idf.get(t["tagid"], 1) for t in tags}
+    n = math.sqrt(sum(x * x for x in v.values())) or 1
+    return {k: x / n for k, x in v.items()}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--keep", type=int, default=75)
+    ap.add_argument("--mark")
+    args = ap.parse_args()
+    history = json.loads(HISTORY.read_text("utf-8")) if HISTORY.exists() else {}
+    if args.mark:
+        for a in args.mark.split(","):
+            history[str(int(a))] = time.strftime("%Y-%m-%d")
+        HISTORY.write_text(json.dumps(history, indent=1), "utf-8")
+        print(f"Zapamietano. Lacznie poleconych: {len(history)}")
+        return
+
+    now = time.time()
+    steam, account, country = settings()
+    played, owned = library(steam, account)
+    wished = wishlist(account)
+    names = {t["tagid"]: t["name"] for t in
+             json.loads(fetch("https://store.steampowered.com/tagdata/populartags/english"))}
+    new = released_since(now - args.days * 86400, country)
+    if not new:
+        sys.exit("BLAD: wyszukiwarka Steam nie zwrocila zadnych nowosci (zmiana formatu?).")
+    known = details(set(played) | wished, country)
+
+    df = defaultdict(int)
+    corpus = list(new.values()) + list(known.values())
+    for it in corpus:
+        for t in it.get("tags", []):
+            df[t["tagid"]] += 1
+    idf = {t: math.log(1 + len(corpus) / n) for t, n in df.items()}
+
+    likes = {}
+    for a, (minutes, last) in played.items():
+        w = math.log1p(minutes / 60)
+        likes[a] = w * (1.5 if now - last < 2 * 365 * 86400 else 1)
+    for a in wished:
+        likes[a] = likes.get(a, 0) + 2.5
+    vectors = {a: tag_vector(known[a], idf) for a in likes if a in known}
+    profile = defaultdict(float)
+    for a, v in vectors.items():
+        for t, x in v.items():
+            profile[t] += likes[a] * x
+    norm = math.sqrt(sum(x * x for x in profile.values())) or 1
+
+    early = {a for a, it in new.items() if it["release"].get("is_early_access")}
+    scored = []
+    for a, it in new.items():
+        if a in owned or a in early or str(a) in history or it.get("type", 0) != 0:
+            continue
+        v = tag_vector(it, idf)
+        fit = sum(x * profile.get(t, 0) for t, x in v.items()) / norm
+        near = sorted(((sum(x * w.get(t, 0) for t, x in v.items()) * (1 + likes[g] / 10), g)
+                       for g, w in vectors.items()), reverse=True)[:4]
+        close = sum(s for s, _ in near) / 4
+        r = it.get("reviews", {}).get("summary_filtered", {})
+        n, pct = r.get("review_count", 0), r.get("percent_positive", 0)
+        quality = (pct / 100 - 0.65) * min(1, math.log10(1 + n) / 3)
+        scored.append((fit + close + 0.6 * quality + (5 if a in wished else 0), a, near, n, pct))
+    scored.sort(key=lambda s: -s[0])
+
+    if ai_status(AI_CANARY)[0] != "ai":
+        warnings.append("Test wykrywania AI nie przeszedl - Steam mogl zmienic format strony; "
+                        "brak deklaracji AI nie jest pewny.")
+    kept, ai, unknown = [], [], []
+    pool = ThreadPoolExecutor(4)  # umiarkowanie, zeby Steam nie zablokowal
+    checked = ((row, st) for i in range(0, len(scored), 20)
+               for row, st in zip(scored[i:i + 20], pool.map(ai_status, [r[1] for r in scored[i:i + 20]])))
+    for (score, a, near, n, pct), (status, quote) in checked:
+        it = new[a]
+        if status != "czysta":
+            (ai if status == "ai" else unknown).append({"appid": a, "nazwa": it["name"], "deklaracja": quote})
+            continue
+        offer = it.get("best_purchase_option", {})
+        rel, info = it["release"], it.get("basic_info", {})
+        kept.append({
+            "appid": a, "nazwa": it["name"], "url": f"https://store.steampowered.com/app/{a}/",
+            "wynik": round(score, 3), "na_liscie_zyczen": a in wished,
+            "premiera": time.strftime("%Y-%m-%d", time.localtime(rel["steam_release_date"])),
+            "cena": "za darmo" if it.get("is_free") else offer.get("formatted_final_price", "brak ceny"),
+            "znizka_proc": offer.get("discount_pct", 0), "recenzje": n, "pozytywne_proc": pct,
+            "tagi": [names.get(t["tagid"], str(t["tagid"])) for t in it.get("tags", [])[:10]],
+            "opis": html.unescape(info.get("short_description", "")),
+            "tworcy": [d["name"] for d in info.get("developers", [])],
+            "podobne_u_ciebie": [
+                {"nazwa": known[g]["name"],
+                 "skad": f"biblioteka, {played[g][0] / 60:.0f} h" if g in played
+                 else "biblioteka" if g in owned else "lista życzeń"} for _, g in near],
+        })
+        if len(kept) >= args.keep:
+            break
+    pool.shutdown()
+    top = sorted((a for a in played if a in known), key=lambda a: -played[a][0])[:40]
+    recent = sorted((a for a in played if a in known), key=lambda a: -played[a][1])[:20]
+    result = {
+        "wygenerowano": time.strftime("%Y-%m-%d %H:%M"), "dni": args.days, "ostrzezenia": warnings,
+        "statystyki": {"nowe_gry": len(new), "pominiete_wczesny_dostep": len(early), "sprawdzone_pod_katem_ai": len(kept) + len(ai) + len(unknown),
+                       "odrzucone_ai": len(ai), "nie_dalo_sie_sprawdzic_ai": len(unknown),
+                       "gry_z_czasem_gry": len(played), "lista_zyczen": len(wished)},
+        "odrzucone_ai": ai, "nie_dalo_sie_sprawdzic_ai": unknown,
+        "profil": {"ulubione_tagi": [names.get(t, str(t)) for t, _ in
+                                     sorted(profile.items(), key=lambda p: -p[1])[:25]],
+                   "najdluzej_grane": [f"{known[a]['name']} ({played[a][0] // 60} h)" for a in top],
+                   "ostatnio_grane": [known[a]["name"] for a in recent],
+                   "z_listy_zyczen": [known[a]["name"] for a in wished if a in known][:60]},
+        "kandydaci": kept}
+    OUT.write_text(json.dumps(result, ensure_ascii=False, indent=1), "utf-8")
+    print(json.dumps(result["statystyki"], ensure_ascii=False), "\nOstrzezenia:", warnings, "\nZapisano:", OUT)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()

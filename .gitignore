@@ -1,0 +1,5 @@
+# dane osobiste i wyniki - nigdy nie trafiaja do repozytorium
+config.json
+kandydaci.json
+polecone.json
+__pycache__/
