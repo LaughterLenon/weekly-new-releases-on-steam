@@ -79,3 +79,7 @@ Skrypt łączy się tylko ze Steamem. Wysyła tam identyfikator konta (żeby pob
 - Skrypt czyta strony sklepu, więc zmiana ich wyglądu może wymagać poprawki.
 
 Projekt nie jest powiązany z Valve.
+
+## Licencja
+
+[MIT](LICENSE): możesz używać, zmieniać i rozpowszechniać ten kod, zachowując informację o autorze.
