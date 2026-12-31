@@ -14,7 +14,7 @@ Nie potrzebuje klucza API ani logowania do Steam.
 
 - Python 3.9 lub nowszy (bez dodatkowych pakietów)
 - aplikacja Steam z zalogowanym kontem na tym samym komputerze
-- publiczna lista życzeń na Steam (bez niej agent korzysta tylko z biblioteki)
+- publiczna lista życzeń na Steam (bez niej agent korzysta tylko z biblioteki i może polecić grę, którą masz, ale jej nie uruchamiałeś)
 - aplikacja Claude z Claude Code i zaplanowanymi zadaniami
 
 Skrypt był sprawdzany na Windows 11. Ścieżki dla Linuksa i macOS są dodane, ale nieprzetestowane.
@@ -43,13 +43,13 @@ Zadanie rusza, gdy aplikacja Claude jest otwarta, a komputer włączony. Każde 
 
 ## Ustawienia
 
-Folder Steam i ostatnio używane konto są wykrywane automatycznie. Jeśli to nie zadziała, skopiuj `config.example.json` jako `config.json` i zmień:
+Folder Steam i konto są wykrywane automatycznie. Jeśli to nie zadziała albo na komputerze jest kilka kont Steam, skopiuj `config.example.json` jako `config.json` i zmień:
 
 | Pole | Znaczenie |
 |---|---|
 | `steam_path` | folder, w którym jest zainstalowany Steam |
-| `account_id` | numer folderu z `Steam/userdata` albo SteamID64; `0` oznacza automatyczny wybór |
-| `country` | kraj, dla którego pobierane są ceny, np. `PL` |
+| `account_id` | numer folderu z `Steam/userdata` albo SteamID64; `0` oznacza automatyczny wybór, gdy konto jest jedno |
+| `country` | dwuliterowy kod kraju, dla którego pobierane są ceny, np. `PL` albo `GB` |
 
 Opcje skryptu:
 
@@ -58,9 +58,10 @@ Opcje skryptu:
 | `--days 14` | nowości dokładnie z 14 dni |
 | `--keep 100` | 100 kandydatów zamiast 75 |
 | `--mark 123,456` | zapisuje gry z `kandydaci.json` jako polecone, żeby nie wróciły |
-| `--unmark-last` | cofa ostatni zapis, np. gdy zadanie przerwało się przed pokazaniem listy |
+| `--unmark-last` | cofa zapis z bieżącego przebiegu |
+| `--unmark-last 2027-01-03` | cofa zapis z podanego dnia, np. gdy zadanie zapisało gry, ale przerwało się przed pokazaniem listy |
 
-Bez `--days` skrypt sprawdza co najmniej 7 dni. Jeśli poprzedni przebieg był dawniej, sięga do niego (najwyżej 21 dni), żeby nie pominąć premier.
+Bez `--days` skrypt sprawdza co najmniej 7 dni. Jeśli ostatni pełny przebieg był dawniej, sięga do niego (najwyżej 21 dni), żeby nie pominąć premier. Opcji `--days`, `--mark` i `--unmark-last` nie można łączyć.
 
 Liczbę proponowanych gier i wygląd tabeli zmienisz w treści zadania.
 
