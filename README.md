@@ -1,12 +1,12 @@
 # Weekly New Releases on Steam
 
-Agent dla Claude Code, który raz w tygodniu proponuje 30 gier wydanych na Steam w ostatnich 7 dniach, dobranych do Twojej biblioteki i listy życzeń. Przy każdej grze podaje, do którego z Twoich tytułów jest podobna.
+Agent dla Claude Code, który raz w tygodniu proponuje 30 gier wydanych na Steam w ostatnim tygodniu, dobranych do Twojej biblioteki i listy życzeń. Przy każdej grze podaje, do którego z Twoich tytułów jest podobna.
 
 Pomija:
 
 - gry z deklaracją użycia AI na stronie sklepu,
 - gry we wczesnym dostępie,
-- gry, które już masz lub które wcześniej polecił.
+- gry, które już masz (o ile widać to w lokalnych plikach Steam) lub które wcześniej polecił.
 
 Nie potrzebuje klucza API ani logowania do Steam.
 
@@ -55,9 +55,12 @@ Opcje skryptu:
 
 | Polecenie | Działanie |
 |---|---|
-| `--days 14` | nowości z 14 dni zamiast 7 |
+| `--days 14` | nowości dokładnie z 14 dni |
 | `--keep 100` | 100 kandydatów zamiast 75 |
-| `--mark 123,456` | zapisuje gry jako polecone, żeby nie wróciły |
+| `--mark 123,456` | zapisuje gry z `kandydaci.json` jako polecone, żeby nie wróciły |
+| `--unmark-last` | cofa ostatni zapis, np. gdy zadanie przerwało się przed pokazaniem listy |
+
+Bez `--days` skrypt sprawdza co najmniej 7 dni. Jeśli poprzedni przebieg był dawniej, sięga do niego (najwyżej 21 dni), żeby nie pominąć premier.
 
 Liczbę proponowanych gier i wygląd tabeli zmienisz w treści zadania.
 
@@ -76,7 +79,8 @@ Skrypt łączy się tylko ze Steamem. Wysyła tam identyfikator konta (żeby pob
 
 - Deklaracje AI wypełniają sami twórcy, więc gra z niezgłoszonym AI może się prześlizgnąć.
 - Odpadają też gry, które użyły AI tylko do grafik w sklepie lub tłumaczeń.
-- Skrypt czyta strony sklepu, więc zmiana ich wyglądu może wymagać poprawki.
+- Skrypt czyta strony sklepu, więc zmiana ich wyglądu może wymagać poprawki. Gdy nie da się wiarygodnie sprawdzić AI albo Steam blokuje zapytania, skrypt kończy się błędem zamiast podawać niepewną listę.
+- Lokalne pliki Steam nie zawierają pełnej biblioteki. Gra kupiona na innym urządzeniu i jeszcze nieuruchomiona może trafić na listę.
 
 Projekt nie jest powiązany z Valve.
 

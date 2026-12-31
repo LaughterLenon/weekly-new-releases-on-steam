@@ -1,11 +1,14 @@
 """Zbiera gry wydane na Steam w ostatnich dniach i ocenia je wg biblioteki i listy zyczen.
 
-  py steam_nowosci.py [--days 7] [--keep 75]   -> kandydaci.json obok skryptu
+  py steam_nowosci.py [--days N] [--keep 75]   -> kandydaci.json obok skryptu
   py steam_nowosci.py --mark 123,456           -> zapamietaj polecone gry (nie wroca)
+  py steam_nowosci.py --unmark-last            -> cofnij ostatni zapis poleconych gier
+
+Bez --days szuka od ostatniego zapisanego przebiegu: co najmniej 7, najwyzej 21 dni.
 
 Tylko biblioteka standardowa; bez klucza API i bez logowania.
 """
-import argparse, html, json, math, re, sys, time, urllib.parse, urllib.request
+import argparse, html, http.client, json, math, os, re, sys, time, urllib.parse, urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,7 +20,64 @@ HISTORY = HERE / "polecone.json"
 OUT = HERE / "kandydaci.json"
 AI_CANARY = 1808500  # ARC Raiders: ma deklaracje AI, sluzy do testu wykrywania
 COOKIE = "birthtime=0; lastagecheckage=1-0-1990; wants_mature_content=1"
+DAY = 86400
+MIN_DAYS, MAX_DAYS = 7, 21
+TIME_LIMIT = 480  # s; zadanie ma limit 10 minut
+MAX_UNKNOWN_IN_ROW = 10
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
 warnings = []
+
+
+class SteamError(Exception):
+    """Steam nie odpowiada albo zwraca niepelne dane - wynik bylby niewiarygodny."""
+
+
+def save(path, data):
+    """Zapis przez plik tymczasowy: przerwanie nie zostawia uszkodzonego pliku."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(tmp, path)
+
+
+def load_batches():
+    """Zapisane przebiegi, od najstarszego: [{"okno_do", "zapisano", "gry": {appid: nazwa}}]."""
+    data = json.loads(HISTORY.read_text("utf-8")) if HISTORY.exists() else {"partie": []}
+    if "partie" in data:
+        return data["partie"]
+    by_day = defaultdict(dict)  # starszy format: {appid: data}
+    for a, day in data.items():
+        by_day[day][a] = ""
+    return [{"okno_do": time.mktime(time.strptime(day, "%Y-%m-%d")), "zapisano": day, "gry": games}
+            for day, games in sorted(by_day.items())]
+
+
+def mark(text):
+    if not OUT.exists():
+        sys.exit("BLAD: brak kandydaci.json - najpierw uruchom skrypt bez --mark.")
+    result = json.loads(OUT.read_text("utf-8"))
+    names = {str(k["appid"]): k["nazwa"] for k in result["kandydaci"]}
+    ids = [x.strip() for x in text.split(",") if x.strip()]
+    wrong = [a for a in ids if a not in names]
+    if wrong or not ids:
+        sys.exit(f"BLAD: nic nie zapisano. Numery spoza kandydaci.json: {', '.join(wrong) or 'pusta lista'}")
+    batches = load_batches()
+    done = {a for b in batches for a in b["gry"]}
+    games = {a: names[a] for a in ids if a not in done}
+    if games:
+        batches.append({"okno_do": result["okno_do"], "zapisano": time.strftime("%Y-%m-%d %H:%M"), "gry": games})
+        save(HISTORY, {"partie": batches})
+    print(f"Zapisano {len(games)} gier (wczesniej zapisane: {len(set(ids)) - len(games)}):")
+    print("\n".join(f"  {a} {n}" for a, n in games.items()))
+
+
+def unmark_last():
+    batches = load_batches()
+    if not batches:
+        sys.exit("BLAD: historia poleconych gier jest pusta.")
+    last = batches.pop()
+    save(HISTORY, {"partie": batches})
+    print(f"Cofnieto zapis z {last['zapisano']} ({len(last['gry'])} gier):")
+    print("\n".join(f"  {a} {n}" for a, n in last["gry"].items()))
 
 
 def find_steam():
@@ -60,10 +120,24 @@ def fetch(url, tries=4):
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Cookie": COOKIE})
             with urllib.request.urlopen(req, timeout=40) as r:
                 return r.read().decode("utf-8", "replace")
-        except OSError:
+        except NETWORK_ERRORS:
             if i == tries - 1:
                 raise
             time.sleep(5 * 3 ** i)
+
+
+def fetch_filled(url, pick, tries=3):
+    """pick(JSON) z ponawianiem; pusta lub uszkodzona odpowiedz to blad, a nie brak danych."""
+    for i in range(tries):
+        try:
+            data = pick(json.loads(fetch(url)))
+        except (ValueError, KeyError):
+            data = None
+        if data:
+            return data
+        if i < tries - 1:
+            time.sleep(5 * 3 ** i)
+    raise SteamError("Steam kilka razy zwrocil pusta odpowiedz")
 
 
 def parse_vdf(text):
@@ -86,14 +160,26 @@ def parse_vdf(text):
 
 
 def library(steam, account):
-    """Zwraca ({appid: (minuty, ostatnio_grane)}, zbior posiadanych)."""
+    """Zwraca ({appid: (minuty, ostatnio_grane)}, gry z pamieci podrecznej Steam, gry zainstalowane)."""
     cfg = steam / "userdata" / str(account) / "config"
     data = parse_vdf((cfg / "localconfig.vdf").read_text("utf-8", "replace"))
     apps = data["userlocalconfigstore"]["software"]["valve"]["steam"]["apps"]
     played = {int(a): (int(v.get("playtime", 0)), int(v.get("lastplayed", 0)))
               for a, v in apps.items() if a.isdigit() and isinstance(v, dict) and int(v.get("playtime", 0))}
-    owned = set(played) | {int(p.stem) for p in (cfg / "librarycache").glob("*.json") if p.stem.isdigit()}
-    return played, owned
+    cached = {int(p.stem) for p in (cfg / "librarycache").glob("*.json") if p.stem.isdigit()}
+    return played, cached, installed(steam)
+
+
+def installed(steam):
+    """Gry zainstalowane na tym komputerze, we wszystkich folderach biblioteki."""
+    folders = {steam}
+    index = steam / "steamapps" / "libraryfolders.vdf"
+    if index.exists():
+        entries = parse_vdf(index.read_text("utf-8", "replace")).get("libraryfolders", {})
+        folders |= {Path(v["path"].replace("\\\\", "\\")) for v in entries.values()
+                    if isinstance(v, dict) and v.get("path")}
+    return {int(m[1]) for f in folders for p in (f / "steamapps").glob("appmanifest_*.acf")
+            if (m := re.fullmatch(r"appmanifest_(\d+)", p.stem))}
 
 
 def wishlist(account):
@@ -113,7 +199,7 @@ def details(ids, country):
                               "include_reviews": True, "include_basic_info": True}}
         url = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=" + \
               urllib.parse.quote(json.dumps(q, separators=(",", ":")))
-        for it in json.loads(fetch(url))["response"].get("store_items", []):
+        for it in fetch_filled(url, lambda d: d["response"].get("store_items")):
             if it.get("success") == 1 and it.get("appid"):
                 out[it["appid"]] = it
     return out
@@ -125,9 +211,7 @@ def released_since(cutoff, country):
     for start in range(0, 5000, 100):
         url = ("https://store.steampowered.com/search/results/?query&count=100&sort_by=Released_DESC"
                f"&category1=998&infinite=1&l=english&cc={country}&ndl=1&start={start}")
-        ids = [int(x) for x in re.findall(r'data-ds-appid="(\d+)"', json.loads(fetch(url))["results_html"])]
-        if not ids:
-            break
+        ids = fetch_filled(url, lambda d: [int(x) for x in re.findall(r'data-ds-appid="(\d+)"', d["results_html"])])
         page = details(ids, country)
         fresh = {a: d for a, d in page.items()
                  if cutoff <= d.get("release", {}).get("steam_release_date", 0) <= time.time()}
@@ -143,8 +227,8 @@ def released_since(cutoff, country):
 def ai_status(appid):
     """(status, tresc deklaracji); status: 'ai', 'czysta' albo 'nieznany'."""
     try:
-        page = fetch(f"https://store.steampowered.com/app/{appid}/?l=english")
-    except OSError:
+        page = fetch(f"https://store.steampowered.com/app/{appid}/?l=english", tries=3)
+    except NETWORK_ERRORS:
         return "nieznany", ""
     m = re.search(r"<h2>\s*AI Generated Content Disclosure\s*</h2>(.{0,3000})", page, re.I | re.S)
     if m:
@@ -164,29 +248,68 @@ def tag_vector(item, idf):
     return {k: x / n for k, x in v.items()}
 
 
+def check_ai_detector():
+    """Bez dzialajacego wykrywania AI kazda gra wygladalaby na czysta, wiec lepiej przerwac."""
+    status = ai_status(AI_CANARY)[0]
+    if status == "nieznany":
+        raise SteamError("nie mozna otworzyc stron gier w sklepie (blokada lub awaria)")
+    if status != "ai":
+        raise SteamError("test wykrywania AI nie przeszedl - Steam prawdopodobnie zmienil wyglad strony gry")
+
+
+def window(now, days, batches):
+    """Poczatek okna premier. Po spoznionym przebiegu siega do poprzedniego, zeby nie bylo luki."""
+    if days:
+        return now - days * DAY
+    last = batches[-1]["okno_do"] if batches else now
+    if last < now - MAX_DAYS * DAY:
+        warnings.append(f"Od ostatniego przebiegu minelo ponad {MAX_DAYS} dni - starszych premier nie sprawdzono.")
+    elif last < now - MIN_DAYS * DAY - 3600:
+        warnings.append(f"Poprzedni przebieg byl {time.strftime('%Y-%m-%d', time.localtime(last))}, "
+                        "wiec okno wydluzono, zeby nie pominac premier.")
+    return max(now - MAX_DAYS * DAY, min(now - MIN_DAYS * DAY, last))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--days", type=int)
     ap.add_argument("--keep", type=int, default=75)
     ap.add_argument("--mark")
+    ap.add_argument("--unmark-last", action="store_true")
     args = ap.parse_args()
-    history = json.loads(HISTORY.read_text("utf-8")) if HISTORY.exists() else {}
-    if args.mark:
-        for a in args.mark.split(","):
-            history[str(int(a))] = time.strftime("%Y-%m-%d")
-        HISTORY.write_text(json.dumps(history, indent=1), "utf-8")
-        print(f"Zapamietano. Lacznie poleconych: {len(history)}")
-        return
+    if args.unmark_last:
+        return unmark_last()
+    if args.mark is not None:
+        return mark(args.mark)
+    try:
+        collect(args)
+    except (SteamError, *NETWORK_ERRORS) as e:
+        sys.exit(f"BLAD: {e}. Nie zapisano kandydatow; sprobuj pozniej.")
 
-    now = time.time()
+
+def collect(args):
+    started, now = time.monotonic(), time.time()
+    OUT.unlink(missing_ok=True)  # po bledzie nie moze zostac wynik z poprzedniego tygodnia
+    batches = load_batches()
+    history = {a for b in batches for a in b["gry"]}
+    if batches and batches[-1]["zapisano"][:10] == time.strftime("%Y-%m-%d"):
+        warnings.append(f"Pominieto {len(batches[-1]['gry'])} gier zapisanych dzis jako polecone. Jesli ich lista "
+                        "nie dotarla do uzytkownika, cofnij zapis przez --unmark-last i uruchom ponownie.")
+    cutoff = window(now, args.days, batches)
+    # reczne, krotkie --days nie moze udawac, ze sprawdzono wszystko od poprzedniego przebiegu
+    gap = args.days and batches and cutoff > batches[-1]["okno_do"]
+    covered_to = batches[-1]["okno_do"] if gap else now
     steam, account, country = settings()
-    played, owned = library(steam, account)
+    check_ai_detector()
+    played, cached, installed_ids = library(steam, account)
     wished = wishlist(account)
+    # Steam trzyma w pamieci podrecznej takze gry, ktorych nie masz; kupione znikaja z listy zyczen
+    owned = set(played) | installed_ids | (cached - wished)
     names = {t["tagid"]: t["name"] for t in
-             json.loads(fetch("https://store.steampowered.com/tagdata/populartags/english"))}
-    new = released_since(now - args.days * 86400, country)
+             fetch_filled("https://store.steampowered.com/tagdata/populartags/english", lambda d: d)}
+    new = released_since(cutoff, country)
     if not new:
-        sys.exit("BLAD: wyszukiwarka Steam nie zwrocila zadnych nowosci (zmiana formatu?).")
+        raise SteamError("wyszukiwarka Steam nie zwrocila zadnych nowosci")
     known = details(set(played) | wished, country)
 
     df = defaultdict(int)
@@ -217,7 +340,7 @@ def main():
         v = tag_vector(it, idf)
         fit = sum(x * profile.get(t, 0) for t, x in v.items()) / norm
         near = sorted(((sum(x * w.get(t, 0) for t, x in v.items()) * (1 + likes[g] / 10), g)
-                       for g, w in vectors.items()), reverse=True)[:4]
+                       for g, w in vectors.items() if g != a), reverse=True)[:4]
         close = sum(s for s, _ in near) / 4
         r = it.get("reviews", {}).get("summary_filtered", {})
         n, pct = r.get("review_count", 0), r.get("percent_positive", 0)
@@ -225,17 +348,23 @@ def main():
         scored.append((fit + close + 0.6 * quality + (5 if a in wished else 0), a, near, n, pct))
     scored.sort(key=lambda s: -s[0])
 
-    if ai_status(AI_CANARY)[0] != "ai":
-        warnings.append("Test wykrywania AI nie przeszedl - Steam mogl zmienic format strony; "
-                        "brak deklaracji AI nie jest pewny.")
     kept, ai, unknown = [], [], []
+    in_row = 0
     pool = ThreadPoolExecutor(4)  # umiarkowanie, zeby Steam nie zablokowal
     checked = ((row, st) for i in range(0, len(scored), 20)
                for row, st in zip(scored[i:i + 20], pool.map(ai_status, [r[1] for r in scored[i:i + 20]])))
     for (score, a, near, n, pct), (status, quote) in checked:
         it = new[a]
+        in_row = in_row + 1 if status == "nieznany" else 0
+        if in_row >= MAX_UNKNOWN_IN_ROW:
+            pool.shutdown(cancel_futures=True)
+            raise SteamError(f"nie udalo sie otworzyc {in_row} stron gier z rzedu (blokada lub awaria)")
+        if time.monotonic() - started > TIME_LIMIT:
+            warnings.append(f"Przerwano po {TIME_LIMIT // 60} minutach - sprawdzono tylko czesc nowosci.")
+            break
         if status != "czysta":
-            (ai if status == "ai" else unknown).append({"appid": a, "nazwa": it["name"], "deklaracja": quote})
+            (ai if status == "ai" else unknown).append({"appid": a, "nazwa": it["name"], "deklaracja": quote,
+                                                        "na_liscie_zyczen": a in wished})
             continue
         offer = it.get("best_purchase_option", {})
         rel, info = it["release"], it.get("basic_info", {})
@@ -255,12 +384,23 @@ def main():
         })
         if len(kept) >= args.keep:
             break
-    pool.shutdown()
+    pool.shutdown(cancel_futures=True)
+    if scored and not kept:
+        raise SteamError("zadna nowosc nie przeszla sprawdzenia AI")
+    missed = [u["nazwa"] for u in unknown if u["na_liscie_zyczen"]]
+    if missed:
+        warnings.append("Nie udalo sie sprawdzic gier z listy zyczen: " + ", ".join(missed))
+    if len(unknown) > 0.05 * (len(kept) + len(ai) + len(unknown)):
+        warnings.append(f"Nie udalo sie sprawdzic {len(unknown)} gier - lista moze pomijac dobre tytuly.")
     top = sorted((a for a in played if a in known), key=lambda a: -played[a][0])[:40]
     recent = sorted((a for a in played if a in known), key=lambda a: -played[a][1])[:20]
     result = {
-        "wygenerowano": time.strftime("%Y-%m-%d %H:%M"), "dni": args.days, "ostrzezenia": warnings,
-        "statystyki": {"nowe_gry": len(new), "pominiete_wczesny_dostep": len(early), "sprawdzone_pod_katem_ai": len(kept) + len(ai) + len(unknown),
+        "wygenerowano": time.strftime("%Y-%m-%d %H:%M"), "okno_do": covered_to,
+        "okno_od": time.strftime("%Y-%m-%d %H:%M", time.localtime(cutoff)), "dni": round((now - cutoff) / DAY, 1),
+        "ostrzezenia": warnings,
+        "statystyki": {"nowe_gry": len(new), "pominiete_wczesny_dostep": len(early),
+                       "pominiete_posiadane": len(owned & set(new)),
+                       "sprawdzone_pod_katem_ai": len(kept) + len(ai) + len(unknown),
                        "odrzucone_ai": len(ai), "nie_dalo_sie_sprawdzic_ai": len(unknown),
                        "gry_z_czasem_gry": len(played), "lista_zyczen": len(wished)},
         "odrzucone_ai": ai, "nie_dalo_sie_sprawdzic_ai": unknown,
@@ -270,7 +410,7 @@ def main():
                    "ostatnio_grane": [known[a]["name"] for a in recent],
                    "z_listy_zyczen": [known[a]["name"] for a in wished if a in known][:60]},
         "kandydaci": kept}
-    OUT.write_text(json.dumps(result, ensure_ascii=False, indent=1), "utf-8")
+    save(OUT, result)
     print(json.dumps(result["statystyki"], ensure_ascii=False), "\nOstrzezenia:", warnings, "\nZapisano:", OUT)
 
 

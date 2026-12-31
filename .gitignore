@@ -3,3 +3,4 @@ config.json
 kandydaci.json
 polecone.json
 __pycache__/
+*.tmp
